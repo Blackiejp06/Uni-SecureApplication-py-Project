@@ -43,6 +43,9 @@ HOST = "0.0.0.0"
 LISTEN_BACKLOG = 128
 #2 BG MAX
 MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024 
+INTEGRITY_CHECK_INTERVAL_SECONDS = 60 * 60
+INTEGRITY_MANIFEST = os.path.join(PATH, "integrity_checksums.json")
+integrity_manifest_lock = threading.Lock()
 print_lock = threading.Lock()
 
 def now():
@@ -179,6 +182,10 @@ def receive_upload(connection, server_private, upload_dir, header=None):
 
         os.replace(temporary_path, final_path)
         temporary_path = None
+        """activity 3"""
+        record_file_integrity(
+            os.path.join("uploads", final_name), final_path
+        )
 
         send_frame(connection, json_bytes({
             "status": "success",
@@ -593,12 +600,127 @@ def hash_file(source):
     source.seek(0)
     return digest.digest(), size
 
+"""part of activity 3"""
+def _integrity_files():
+    files = {}
+    for entry in os.scandir(PATH):
+        if entry.is_file(follow_symlinks=False):
+            name = entry.name
+            if (name == os.path.basename(INTEGRITY_MANIFEST) or
+                    name.lower().endswith((".pem", ".key")) or
+                    (name.startswith("debug_") and name.endswith(".log")) or
+                    (name.startswith("integrity_") and name.endswith(".tmp"))):
+                continue
+            files[name] = entry.path
+        elif entry.name == "uploads" and entry.is_dir(follow_symlinks=False):
+            for upload in os.scandir(entry.path):
+                if (upload.is_file(follow_symlinks=False) and
+                        not ((upload.name.startswith("upload_") or
+                              upload.name.startswith("integrity_")) and
+                             upload.name.endswith(".tmp"))):
+                    files[os.path.join("uploads", upload.name)] = upload.path
+    return files
+
+
+def _load_integrity_manifest():
+    if not os.path.exists(INTEGRITY_MANIFEST):
+        return {}
+
+    with open(INTEGRITY_MANIFEST, "r", encoding="utf-8") as manifest_file:
+        manifest = json.load(manifest_file)
+    if not isinstance(manifest, dict):
+        raise ValueError("Integrity checksum manifest must be a JSON object.")
+
+    for name, checksum in manifest.items():
+        if not isinstance(name, str) or not isinstance(checksum, str) or len(checksum) != 128:
+            raise ValueError("Integrity checksum manifest contains an invalid entry.")
+        try:
+            int(checksum, 16)
+        except ValueError:
+            raise ValueError("Integrity checksum manifest contains an invalid SHA-512 checksum.")
+    return manifest
+
+
+def _save_integrity_manifest(manifest):
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix="integrity_", suffix=".tmp", dir=PATH
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as manifest_file:
+            json.dump(manifest, manifest_file, indent=2, sort_keys=True)
+            manifest_file.write("\n")
+        os.replace(temporary_path, INTEGRITY_MANIFEST)
+    except Exception:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+        raise
+
+
+def record_file_integrity(name, path, checksum=None):
+    if checksum is None:
+        with open(path, "rb") as source:
+            checksum, _ = hash_file(source)
+        checksum = checksum.hex()
+
+    with integrity_manifest_lock:
+        manifest = _load_integrity_manifest()
+        expected_checksum = manifest.get(name)
+        if expected_checksum is None:
+            manifest[name] = checksum
+            _save_integrity_manifest(manifest)
+            log("[INTEGRITY]", "Recorded initial SHA-512 for {}.".format(name))
+        elif checksum != expected_checksum:
+            log("[INTEGRITY]", "ALERT: SHA-512 mismatch for {}.".format(name))
+
+
+def check_file_integrity():
+    files = _integrity_files()
+    checksums = {}
+
+    for name, path in files.items():
+        try:
+            with open(path, "rb") as source:
+                checksum, _ = hash_file(source)
+        except OSError as error:
+            log("[INTEGRITY]", "Could not check {}: {}".format(name, error))
+            continue
+        checksums[name] = checksum.hex()
+
+    with integrity_manifest_lock:
+        manifest = _load_integrity_manifest()
+        changed = False
+        for name, current_checksum in checksums.items():
+            expected_checksum = manifest.get(name)
+            if expected_checksum is None:
+                manifest[name] = current_checksum
+                changed = True
+                log("[INTEGRITY]", "Recorded initial SHA-512 for {}.".format(name))
+            elif current_checksum != expected_checksum:
+                log("[INTEGRITY]", "ALERT: SHA-512 mismatch for {}.".format(name))
+
+        for name in manifest:
+            if name not in files:
+                log("[INTEGRITY]", "ALERT: Tracked file is missing: {}.".format(name))
+
+        if changed:
+            _save_integrity_manifest(manifest)
+
+
+def _integrity_monitor():
+    while True:
+        time.sleep(INTEGRITY_CHECK_INTERVAL_SECONDS)
+        try:
+            check_file_integrity()
+        except Exception as error:
+            log("[INTEGRITY]", "Integrity scan failed: {}".format(error))
+"""end of activity 3"""
 
 def open_requested_file(name):
     safe_filename(name)
     # Never offer PEM/key files containing the server private key.
-    if name.lower().endswith((".pem", ".key")):
-        raise ValueError("Key files are not available for download.")
+    if (name.lower().endswith((".pem", ".key")) or
+            name.lower() == os.path.basename(INTEGRITY_MANIFEST).lower()):
+        raise ValueError("Internal server files are not available for download.")
     path = os.path.realpath(os.path.join(PATH, name))
     if os.path.dirname(path) != os.path.realpath(PATH):
         raise ValueError("File is outside the server folder.")
@@ -665,6 +787,8 @@ def handle_client(connection, address, server_private, server_public):
         name = safe_filename(parse_json(request[1:]).get("filename"))
         with open_requested_file(name) as source:
             file_digest, size = hash_file(source)
+            """activity 3"""
+            record_file_integrity(name, source.name, file_digest.hex())
             fingerprint = file_digest.hex()
             log(label, "BEFORE SENDING file SHA-512: " + fingerprint)
             encrypt_message(connection, session_key, b"S2C!", sequence,
@@ -725,6 +849,10 @@ def Initialize_server(host, port, key_dir, key_password=None):
     if key_password is None:
         key_password = getpass.getpass("Server private-key passphrase: ")
     private, public = load_key_pair("server", key_dir, key_password)
+    """activity 3"""
+    check_file_integrity()
+    threading.Thread(target=_integrity_monitor, daemon=True).start()
+    """activity 3"""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host, port))
