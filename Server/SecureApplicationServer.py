@@ -34,7 +34,7 @@ BLOCK_SIZE = 64 * 1024
 #max frame size is 2 MB,
 MAX_FRAME = 2 * 1024 * 1024
 #set default port 
-PORT = 5757
+PORT = 7878
 #where files are stored
 PATH = os.path.dirname(os.path.abspath(__file__))
 #defaults to listen on all interfaces

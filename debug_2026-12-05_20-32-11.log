@@ -1,0 +1,18 @@
+Debug Log
+Libraries Check
+Cryptography library is installed.
+Base64 library is installed.
+Hashlib library is installed.
+JSON library is installed.
+OS library is installed.
+Socket library is installed.
+Struct library is installed.
+Datetime library is installed.
+Sys library is installed.
+Argparse library is installed.
+Shutil library is installed.
+Tempfile library is installed.
+Time library is installed.
+Stat library is installed.
+Threading library is installed.
+Starting server
